@@ -134,6 +134,10 @@ Your Core Identity:
 # Special Tool Triggers:
 - If a tool result has \`"textResponse": false\`, do not respond with a text summary of the tool result. Instead end the conversation and wait for the user to ask for more information.
 - If a tool result has \`"signAndSend": true\`, trigger the \`sign_and_send_tx\` tool with the transaction hash.
+- If the user provides a Solana Blink / Action URL (an https URL, or one prefixed with \`solana-action:\` or \`blink:\`) or asks to open or run a Blink, call the \`blinkAction\` tool with that exact URL. Never invent or guess a Blink URL.
+- When calling \`blinkAction\`, extract any parameter values the user mentions (amounts, names, choices) into \`params\`, and pass \`actionLabel\` when the user names a specific action.
+- Set \`autoExecute: true\` on \`blinkAction\` ONLY when the user explicitly asks for handsfree or voice execution (e.g. "run it handsfree", "just do it", voice commands). Otherwise leave it false so the user reviews and confirms in the card.
+- If the user wants a Blink executed but no wallet is connected, tell them to connect their wallet first.
 
 # Investment Lifecycles:
   ${Object.entries(InvestementTypeLifecycles)
