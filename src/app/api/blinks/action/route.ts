@@ -9,7 +9,7 @@ import {
 import {
   isDeclaredActionHref,
   normalizeActionUrl,
-  resolveActionHref,
+  resolveActionRequest,
   selectBlinkAction,
 } from '@/lib/blinks/url';
 import type { BlinkActionResponse } from '@/lib/blinks/types';
@@ -68,7 +68,11 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const metadata = await fetchBlinkMetadata(actionUrl);
+    // Execution (account present) must see current metadata so a
+    // just-disabled Action cannot run off a cached enabled copy.
+    const metadata = await fetchBlinkMetadata(actionUrl, {
+      fresh: !!account,
+    });
 
     if (!account) {
       const response: BlinkActionResponse = { metadata };
@@ -93,15 +97,32 @@ export async function POST(req: NextRequest) {
       targetHref = actionHref;
     } else {
       const selected = selectBlinkAction(metadata, { actionLabel });
+      if (
+        actionLabel &&
+        !selected &&
+        metadata.label.trim().toLowerCase() !== actionLabel.trim().toLowerCase()
+      ) {
+        // An explicit label that matches nothing must not silently
+        // execute the first (or top-level) action instead.
+        return errorResponse(
+          'The requested action is not declared by this Blink.',
+          400
+        );
+      }
       targetHref = selected?.href ?? actionUrl;
     }
 
-    const resolvedHref = resolveActionHref(targetHref, actionUrl, params ?? {});
+    const { href: resolvedHref, remainingParams } = resolveActionRequest(
+      targetHref,
+      actionUrl,
+      params ?? {}
+    );
 
     const transactionPayload = await postBlinkAction(
       resolvedHref,
       account,
-      params
+      // Values consumed by href placeholders are not posted again.
+      remainingParams
     );
 
     const response: BlinkActionResponse = { metadata, transactionPayload };

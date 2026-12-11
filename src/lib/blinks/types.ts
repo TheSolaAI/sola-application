@@ -72,6 +72,12 @@ export interface BlinkToolData {
   params?: Record<string, string>;
   autoExecute?: boolean;
   account?: string;
+  /**
+   * Unique id for this tool invocation. Handsfree execution claims it
+   * in persistent browser storage before running, so re-rendering a
+   * persisted card (reload, revisiting the chat) cannot run it twice.
+   */
+  executionId?: string;
 }
 
 /** Request body for POST /api/blinks/action. */

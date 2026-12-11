@@ -61,52 +61,69 @@ export function normalizeActionUrl(raw: string): string {
 
 /**
  * Resolves an action href against the metadata URL and substitutes
- * `{param}` placeholders from `params`. Parameters that are not consumed
- * by a placeholder are left for the POST body `data` field (handled by
- * the caller), per the Actions spec.
+ * `{param}` placeholders from `params`, returning both the href and the
+ * parameters that were NOT consumed by a placeholder. Only the latter
+ * belong in the POST body `data` field, per the Actions spec — sending
+ * consumed values again makes some endpoints reject the request.
  */
-export function resolveActionHref(
+export function resolveActionRequest(
   href: string,
   baseUrl: string,
   params: Record<string, string> = {}
-): string {
+): { href: string; remainingParams: Record<string, string> } {
   const resolved = new URL(href, baseUrl);
+  const consumed = new Set<string>();
 
-  const substitutedPath = resolved.pathname.replace(
-    /\{([^}]+)\}/g,
-    (_match, name: string) => {
-      const value = params[name];
-      if (value === undefined) {
-        throw new Error(`Missing required action parameter: ${name}`);
-      }
-      return encodeURIComponent(value);
+  const substitute = (name: string, encode: boolean): string => {
+    const value = params[name];
+    if (value === undefined) {
+      throw new Error(`Missing required action parameter: ${name}`);
     }
+    consumed.add(name);
+    return encode ? encodeURIComponent(value) : value;
+  };
+
+  // URL parsing percent-encodes braces in the pathname ({amount} becomes
+  // %7Bamount%7D), so match both spellings.
+  resolved.pathname = resolved.pathname.replace(
+    /(?:\{|%7B)([^}%]+)(?:\}|%7D)/gi,
+    (_match, name: string) => substitute(name, true)
   );
-  resolved.pathname = substitutedPath;
 
   // Substitute placeholders that appear in existing query values.
   for (const [key, value] of Array.from(resolved.searchParams.entries())) {
     if (value.includes('{')) {
       resolved.searchParams.set(
         key,
-        value.replace(/\{([^}]+)\}/g, (_match, name: string) => {
-          const paramValue = params[name];
-          if (paramValue === undefined) {
-            throw new Error(`Missing required action parameter: ${name}`);
-          }
-          return paramValue;
-        })
+        value.replace(/\{([^}]+)\}/g, (_match, name: string) =>
+          substitute(name, false)
+        )
       );
     }
   }
 
-  return resolved.toString();
+  const remainingParams = Object.fromEntries(
+    Object.entries(params).filter(([name]) => !consumed.has(name))
+  );
+  return { href: resolved.toString(), remainingParams };
+}
+
+export function resolveActionHref(
+  href: string,
+  baseUrl: string,
+  params: Record<string, string> = {}
+): string {
+  return resolveActionRequest(href, baseUrl, params).href;
 }
 
 /**
  * Picks the linked action to execute: exact href match first, then
  * case-insensitive label match, then index. Returns undefined when the
- * metadata declares no linked actions (the top-level action is used).
+ * metadata declares no linked actions (the top-level action is used),
+ * and also when an explicitly requested href/label matches nothing —
+ * silently falling back to the first action could submit a different
+ * action than the one that was asked for, handsfree included. Callers
+ * that passed an explicit selector must treat undefined as an error.
  */
 export function selectBlinkAction(
   metadata: BlinkMetadata,
@@ -118,24 +135,18 @@ export function selectBlinkAction(
   }
 
   if (selector.actionHref) {
-    const byHref = actions.find((a) => a.href === selector.actionHref);
-    if (byHref) return byHref;
+    return actions.find((a) => a.href === selector.actionHref);
   }
 
   if (selector.actionLabel) {
     const wanted = selector.actionLabel.trim().toLowerCase();
-    const byLabel = actions.find(
-      (a) => a.label.trim().toLowerCase() === wanted
-    );
-    if (byLabel) return byLabel;
+    return actions.find((a) => a.label.trim().toLowerCase() === wanted);
   }
 
-  if (
-    selector.index !== undefined &&
-    selector.index >= 0 &&
-    selector.index < actions.length
-  ) {
-    return actions[selector.index];
+  if (selector.index !== undefined) {
+    return selector.index >= 0 && selector.index < actions.length
+      ? actions[selector.index]
+      : undefined;
   }
 
   return actions[0];

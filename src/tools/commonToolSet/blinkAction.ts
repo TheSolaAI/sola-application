@@ -87,6 +87,7 @@ export function createBlinkActionTool(context: ToolContext) {
           params: params.params,
           autoExecute,
           account: context.publicKey,
+          executionId: crypto.randomUUID(),
         };
 
         return {

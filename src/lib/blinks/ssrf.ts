@@ -4,16 +4,19 @@
  * Server-only module (uses node:dns / node:net). Never import from client
  * components.
  *
- * Residual risk (documented honestly): DNS is validated immediately
- * before each fetch and redirects are followed manually with per-hop
- * re-validation, which narrows but does not fully eliminate the
- * DNS-rebinding TOCTOU window. Fully closing it requires IP-pinned
- * connections (custom undici dispatcher) — noted as a follow-up rather
- * than overclaimed here.
+ * DNS rebinding: each hop is resolved and validated once, and the
+ * outbound connection is then pinned to those exact addresses through a
+ * custom `lookup` for node:http(s). The URL hostname is left untouched,
+ * so TLS SNI / certificate verification and the HTTP Host header still
+ * use the original hostname — the connection can never be re-resolved
+ * to a different (e.g. internal) address than the one that was checked.
  */
 
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { isIP, type LookupFunction } from 'node:net';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 
 const DNS_TIMEOUT_MS = 3_000;
 const FETCH_TIMEOUT_MS = 8_000;
@@ -127,13 +130,23 @@ async function lookupAllWithTimeout(
   }
 }
 
+interface SafeTarget {
+  url: URL;
+  /** Validated public addresses the connection must be pinned to. */
+  addresses: Array<{ address: string; family: number }>;
+}
+
 /**
  * Validates that a URL is safe to fetch server-side:
  * - http/https only, no embedded credentials,
  * - IP literals must be public,
  * - hostnames must resolve (all addresses) to public IPs.
+ *
+ * Returns the validated addresses alongside the URL so the caller can
+ * pin the connection to them instead of letting the HTTP client
+ * re-resolve the hostname (DNS rebinding).
  */
-export async function assertSafeActionUrl(rawUrl: string): Promise<URL> {
+async function resolveSafeActionUrl(rawUrl: string): Promise<SafeTarget> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -153,11 +166,12 @@ export async function assertSafeActionUrl(rawUrl: string): Promise<URL> {
     throw new Error('URL has no hostname.');
   }
 
-  if (isIP(hostname)) {
+  const literalFamily = isIP(hostname);
+  if (literalFamily) {
     if (isPrivateIP(hostname)) {
       throw new Error('Action URL resolves to a non-public address.');
     }
-    return url;
+    return { url, addresses: [{ address: hostname, family: literalFamily }] };
   }
 
   const addresses = await lookupAllWithTimeout(hostname);
@@ -170,7 +184,37 @@ export async function assertSafeActionUrl(rawUrl: string): Promise<URL> {
     }
   }
 
-  return url;
+  return { url, addresses };
+}
+
+export async function assertSafeActionUrl(rawUrl: string): Promise<URL> {
+  return (await resolveSafeActionUrl(rawUrl)).url;
+}
+
+/**
+ * A dns.lookup replacement that only ever hands back the addresses that
+ * were validated for this hop, so the socket connects to a checked
+ * public IP even if the attacker's DNS answers change afterwards.
+ */
+function pinnedLookup(addresses: SafeTarget['addresses']): LookupFunction {
+  return (_hostname, options, callback) => {
+    const usable = options.family
+      ? addresses.filter((a) => a.family === options.family)
+      : addresses;
+    if (usable.length === 0) {
+      const error = new Error(
+        'No validated address for the requested family.'
+      ) as NodeJS.ErrnoException;
+      error.code = 'ENOTFOUND';
+      callback(error, options.all ? [] : '', undefined);
+      return;
+    }
+    if (options.all) {
+      callback(null, usable, undefined);
+    } else {
+      callback(null, usable[0].address, usable[0].family);
+    }
+  };
 }
 
 export interface SafeFetchResult {
@@ -180,37 +224,76 @@ export interface SafeFetchResult {
   finalUrl: string;
 }
 
-async function readBodyWithCap(response: Response): Promise<string> {
-  if (!response.body) {
-    return '';
+function toHeaders(response: IncomingMessage): Headers {
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(response.headers)) {
+    if (value === undefined) continue;
+    headers.set(name, Array.isArray(value) ? value.join(', ') : value);
   }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
+  return headers;
+}
+
+async function readBodyWithCap(response: IncomingMessage): Promise<string> {
+  const encoding = (response.headers['content-encoding'] ?? '')
+    .toLowerCase()
+    .trim();
+  const stream =
+    encoding === 'gzip' || encoding === 'x-gzip'
+      ? response.pipe(createGunzip())
+      : encoding === 'deflate'
+        ? response.pipe(createInflate())
+        : encoding === 'br'
+          ? response.pipe(createBrotliDecompress())
+          : response;
+
+  const chunks: Buffer[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > MAX_RESPONSE_BYTES) {
-        await reader.cancel().catch(() => undefined);
-        throw new Error('Action response exceeded the size limit.');
-      }
-      chunks.push(value);
+  // The cap applies to the decoded body, so a small compressed payload
+  // cannot expand past the limit.
+  for await (const chunk of stream) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      response.destroy();
+      throw new Error('Action response exceeded the size limit.');
     }
+    chunks.push(buffer);
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(merged);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function requestPinned(
+  target: SafeTarget,
+  method: string,
+  headers: Record<string, string>,
+  body: string | undefined,
+  signal: AbortSignal
+): Promise<IncomingMessage> {
+  const request = target.url.protocol === 'https:' ? httpsRequest : httpRequest;
+  return new Promise((resolve, reject) => {
+    const req = request(
+      target.url,
+      {
+        method,
+        headers,
+        // Pin the socket to the validated addresses. The URL (and thus
+        // TLS servername / certificate check and Host header) keeps the
+        // original hostname.
+        lookup: pinnedLookup(target.addresses),
+        signal,
+      },
+      resolve
+    );
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
 }
 
 /**
  * Fetches an Action endpoint with SSRF validation on the initial URL and
- * on every redirect hop, an overall timeout, and a response-size cap.
+ * on every redirect hop, connections pinned to the validated addresses,
+ * a timeout that also covers reading the body, and a response-size cap.
  */
 export async function safeBlinkFetch(
   rawUrl: string,
@@ -220,57 +303,82 @@ export async function safeBlinkFetch(
     body?: string;
   } = {}
 ): Promise<SafeFetchResult> {
-  let currentUrl = await assertSafeActionUrl(rawUrl);
+  let target = await resolveSafeActionUrl(rawUrl);
   let method = (init.method ?? 'GET').toUpperCase();
   let body = init.body;
+  let headers: Record<string, string> = { ...(init.headers ?? {}) };
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-    let response: Response;
+    // The timer stays armed until the body has been consumed (or the
+    // redirect body discarded), so a stalled or slow-drip body cannot
+    // hold the request open past the timeout.
     try {
-      response = await fetch(currentUrl.toString(), {
+      const sendBody = method === 'GET' || method === 'HEAD' ? undefined : body;
+      const requestHeaders = { ...headers };
+      if (sendBody !== undefined) {
+        requestHeaders['Content-Length'] = String(Buffer.byteLength(sendBody));
+      }
+      const response = await requestPinned(
+        target,
         method,
-        headers: init.headers,
-        body: method === 'GET' || method === 'HEAD' ? undefined : body,
-        redirect: 'manual',
-        signal: controller.signal,
-      });
+        requestHeaders,
+        sendBody,
+        controller.signal
+      );
+      const status = response.statusCode ?? 0;
+
+      if (![301, 302, 303, 307, 308].includes(status)) {
+        const text = await readBodyWithCap(response);
+        return {
+          status,
+          headers: toHeaders(response),
+          text,
+          finalUrl: target.url.toString(),
+        };
+      }
+
+      const location = response.headers.location;
+      // Release the redirect response before issuing the next request.
+      response.destroy();
+      if (!location) {
+        throw new Error(
+          'Action endpoint returned a redirect with no location.'
+        );
+      }
+      if (hop === MAX_REDIRECTS) {
+        throw new Error('Action endpoint redirected too many times.');
+      }
+
+      const nextUrl = new URL(location, target.url);
+      // Re-validate (and re-pin) every hop before following it.
+      target = await resolveSafeActionUrl(nextUrl.toString());
+
+      // 303 always, and 301/302 for POST (per fetch/browser behaviour),
+      // downgrade to GET: never replay the account/parameter body to a
+      // redirect target the caller did not choose. 307/308 preserve the
+      // method and body by definition.
+      if (
+        status === 303 ||
+        ((status === 301 || status === 302) && method === 'POST')
+      ) {
+        method = 'GET';
+        body = undefined;
+        headers = Object.fromEntries(
+          Object.entries(headers).filter(
+            ([name]) =>
+              !['content-type', 'content-length'].includes(name.toLowerCase())
+          )
+        );
+      }
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
+      if (controller.signal.aborted) {
         throw new Error('Action request timed out.');
       }
       throw error;
     } finally {
       clearTimeout(timer);
-    }
-
-    const isRedirect = [301, 302, 303, 307, 308].includes(response.status);
-    if (!isRedirect) {
-      const text = await readBodyWithCap(response);
-      return {
-        status: response.status,
-        headers: response.headers,
-        text,
-        finalUrl: currentUrl.toString(),
-      };
-    }
-
-    const location = response.headers.get('location');
-    if (!location) {
-      throw new Error('Action endpoint returned a redirect with no location.');
-    }
-    if (hop === MAX_REDIRECTS) {
-      throw new Error('Action endpoint redirected too many times.');
-    }
-
-    const nextUrl = new URL(location, currentUrl);
-    // Re-validate every hop before following it.
-    currentUrl = await assertSafeActionUrl(nextUrl.toString());
-
-    if (response.status === 303) {
-      method = 'GET';
-      body = undefined;
     }
   }
 

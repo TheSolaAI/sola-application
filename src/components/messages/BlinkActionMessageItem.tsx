@@ -91,6 +91,83 @@ function deserializeTransaction(
   }
 }
 
+/**
+ * Validates values against the constraints the Action declares —
+ * required, pattern, numeric bounds, date bounds and declared options.
+ * The button does not submit through a form, so the browser never
+ * enforces these on its own. Returns an error message, or null.
+ */
+function paramValidationError(
+  action: BlinkLinkedAction | undefined,
+  values: Record<string, string>
+): string | null {
+  for (const param of action?.parameters ?? []) {
+    const label = param.label ?? param.name;
+    const value = values[param.name] ?? '';
+    if (value.trim() === '') {
+      if (param.required) return `Please fill in "${label}" first.`;
+      continue;
+    }
+    if (
+      (param.type === 'select' || param.type === 'radio') &&
+      param.options &&
+      param.options.length > 0 &&
+      !param.options.some((option) => option.value === value)
+    ) {
+      return `"${label}" is not one of the declared options.`;
+    }
+    if (param.type === 'number') {
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) return `"${label}" must be a number.`;
+      if (param.min !== undefined && numeric < Number(param.min)) {
+        return `"${label}" must be at least ${param.min}.`;
+      }
+      if (param.max !== undefined && numeric > Number(param.max)) {
+        return `"${label}" must be at most ${param.max}.`;
+      }
+    }
+    if (param.type === 'date' || param.type === 'datetime-local') {
+      if (param.min !== undefined && value < String(param.min)) {
+        return `"${label}" must not be before ${param.min}.`;
+      }
+      if (param.max !== undefined && value > String(param.max)) {
+        return `"${label}" must not be after ${param.max}.`;
+      }
+    }
+    if (param.pattern) {
+      let pattern: RegExp | undefined;
+      try {
+        // HTML pattern semantics: the whole value must match.
+        pattern = new RegExp(`^(?:${param.pattern})$`);
+      } catch {
+        pattern = undefined; // invalid declared pattern: browsers ignore it too
+      }
+      if (pattern && !pattern.test(value)) {
+        return `"${label}" does not match the required format.`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Claims a handsfree execution in persistent browser storage before it
+ * runs. A persisted card re-rendered after reload or when revisiting
+ * the chat finds the claim and does not submit the action again.
+ * Returns false when already claimed or storage is unavailable (in
+ * which case handsfree must not run at all).
+ */
+function claimHandsfreeExecution(executionId: string): boolean {
+  try {
+    const key = `blink-handsfree:${executionId}`;
+    if (window.localStorage.getItem(key)) return false;
+    window.localStorage.setItem(key, new Date().toISOString());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
   props,
 }) => {
@@ -122,27 +199,41 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
 
   const selectedAction: BlinkLinkedAction | undefined = useMemo(() => {
     if (linkedActions.length === 0) return undefined;
+    // An explicitly requested href/label that matches nothing selects
+    // nothing: falling back to the first action could submit a
+    // different action than the one that was asked for.
     if (selectedHref) {
-      const byHref = linkedActions.find((a) => a.href === selectedHref);
-      if (byHref) return byHref;
+      return linkedActions.find((a) => a.href === selectedHref);
     }
     if (props.actionLabel) {
       const wanted = props.actionLabel.trim().toLowerCase();
-      const byLabel = linkedActions.find(
-        (a) => a.label.trim().toLowerCase() === wanted
-      );
-      if (byLabel) return byLabel;
+      return linkedActions.find((a) => a.label.trim().toLowerCase() === wanted);
     }
     return linkedActions[0];
   }, [linkedActions, selectedHref, props.actionLabel]);
 
-  const requiredParamsSatisfied = useCallback(
-    (action: BlinkLinkedAction | undefined, values: Record<string, string>) =>
-      (action?.parameters ?? []).every(
-        (param) => !param.required || (values[param.name] ?? '').trim() !== ''
-      ),
-    []
-  );
+  const explicitSelectionMissing =
+    !!metadata &&
+    !selectedAction &&
+    ((!!selectedHref && selectedHref !== props.actionUrl) ||
+      (!!props.actionLabel &&
+        !selectedHref &&
+        metadata.label.trim().toLowerCase() !==
+          props.actionLabel.trim().toLowerCase()));
+
+  // Declared defaults: an option marked `selected` fills in any
+  // parameter neither the tool nor the user has set (an explicit empty
+  // value from the user still wins).
+  const effectiveParamValues = useMemo(() => {
+    const values = { ...paramValues };
+    for (const param of selectedAction?.parameters ?? []) {
+      if (!(param.name in values)) {
+        const declared = param.options?.find((option) => option.selected);
+        if (declared) values[param.name] = declared.value;
+      }
+    }
+    return values;
+  }, [paramValues, selectedAction]);
 
   const loadBlinkMetadata = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -182,7 +273,23 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
           if (requestId !== requestIdRef.current) return false;
           if (data.transaction) {
             if (data.transaction.meta?.err) {
+              // Definitively failed: drop the signature and prepared
+              // payload so Retry prepares a fresh transaction instead
+              // of re-checking this one forever.
+              setSignature(null);
+              setPreparedTransaction(null);
+              setPreparedAccount(null);
               setErrorMessage('Transaction failed on-chain.');
+              setPhase('error');
+              return false;
+            }
+            if (!data.transaction.meta || data.error) {
+              // Present but unverified: never report success. The
+              // signature is kept so Retry re-checks this transaction
+              // rather than sending another one.
+              setErrorMessage(
+                'The transaction could not be verified. Check it on Solscan before retrying.'
+              );
               setPhase('error');
               return false;
             }
@@ -224,6 +331,11 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
         return false;
       }
       if (wallet.address !== account) {
+        // Discard the payload prepared for the old wallet, otherwise
+        // every retry with the newly selected wallet hits this same
+        // mismatch. Retry now prepares a fresh action for that wallet.
+        setPreparedTransaction(null);
+        setPreparedAccount(null);
         setErrorMessage(
           'The connected wallet changed since this Blink was prepared. Review and try again.'
         );
@@ -236,6 +348,18 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
       const signedTransaction = await wallet.signTransaction(transaction);
       if (requestId !== requestIdRef.current) return false;
 
+      // The wallet may have been switched while the signing request
+      // was pending; do not send from the previously selected account.
+      if (useWalletHandler.getState().currentWallet?.address !== account) {
+        setPreparedTransaction(null);
+        setPreparedAccount(null);
+        setErrorMessage(
+          'The connected wallet changed while signing. Nothing was sent — review and try again.'
+        );
+        setPhase('error');
+        return false;
+      }
+
       setPhase('sending');
       const rawTransaction = signedTransaction.serialize();
       const responseData = await postJson<{
@@ -244,7 +368,10 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
         message?: string;
       }>('/api/wallet/sendTransaction', {
         serializedTransaction: Buffer.from(rawTransaction).toString('base64'),
-        options: { skipPreflight: true, maxRetries: 10 },
+        // Preflight stays on: a transaction that is guaranteed to
+        // fail is rejected by simulation instead of being included
+        // on-chain at the user's expense.
+        options: { skipPreflight: false, maxRetries: 10 },
       });
       if (requestId !== requestIdRef.current) return false;
 
@@ -276,8 +403,15 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
         return;
       }
 
-      if (!requiredParamsSatisfied(action, values)) {
-        toast.error('Please fill in the required fields first.');
+      if (explicitSelectionMissing) {
+        toast.error(
+          'The requested action is not offered by this Blink — pick one of its actions first.'
+        );
+        return;
+      }
+      const validationError = paramValidationError(action, values);
+      if (validationError) {
+        toast.error(validationError);
         return;
       }
 
@@ -324,7 +458,7 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
     [
       metadata,
       props.actionUrl,
-      requiredParamsSatisfied,
+      explicitSelectionMissing,
       signAndSendBlinkTransaction,
     ]
   );
@@ -337,21 +471,22 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
    */
   const retryBlinkAction = useCallback(async () => {
     if (inFlightRef.current) return;
+    if (!signature && !(preparedTransaction && preparedAccount)) {
+      await initiateBlinkAction(selectedAction, effectiveParamValues);
+      return;
+    }
     const requestId = ++requestIdRef.current;
     inFlightRef.current = true;
     setErrorMessage(null);
     try {
       if (signature) {
         await confirmBlinkTransaction(signature, requestId);
-        return;
-      }
-      if (preparedTransaction && preparedAccount) {
+      } else if (preparedTransaction && preparedAccount) {
         await signAndSendBlinkTransaction(
           preparedTransaction,
           preparedAccount,
           requestId
         );
-        return;
       }
     } catch (error) {
       if (requestId !== requestIdRef.current) return;
@@ -359,10 +494,14 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
         error instanceof Error ? error.message : 'Blink action failed.'
       );
       setPhase('error');
+      // Stop here. A send request that errored may still have been
+      // accepted by the RPC, so falling through to a fresh transaction
+      // could execute (and charge for) the action a second time. The
+      // prepared payload / signature stay in place, and the next Retry
+      // re-uses exactly that transaction.
     } finally {
       inFlightRef.current = false;
     }
-    await initiateBlinkAction(selectedAction, paramValues);
   }, [
     signature,
     preparedTransaction,
@@ -371,7 +510,7 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
     signAndSendBlinkTransaction,
     initiateBlinkAction,
     selectedAction,
-    paramValues,
+    effectiveParamValues,
   ]);
 
   // Handsfree auto-execute: run once, only when everything checks out.
@@ -398,22 +537,37 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
       );
       return;
     }
-    if (!requiredParamsSatisfied(selectedAction, paramValues)) {
+    if (explicitSelectionMissing) {
       toast.error(
-        'Some required fields are missing — fill them in and confirm manually.'
+        'The requested action is not offered by this Blink — review manually.'
       );
       return;
     }
+    const validationError = paramValidationError(
+      selectedAction,
+      effectiveParamValues
+    );
+    if (validationError) {
+      toast.error(`${validationError} Confirm manually instead.`);
+      return;
+    }
+    // No execution id (a card persisted before ids existed) or an id
+    // that was already claimed: never auto-run. Manual confirm remains
+    // available, so a reload cannot submit the action a second time.
+    if (!props.executionId || !claimHandsfreeExecution(props.executionId)) {
+      return;
+    }
 
-    initiateBlinkAction(selectedAction, paramValues);
+    initiateBlinkAction(selectedAction, effectiveParamValues);
   }, [
     props.autoExecute,
     props.account,
+    props.executionId,
     phase,
     metadata,
     selectedAction,
-    paramValues,
-    requiredParamsSatisfied,
+    effectiveParamValues,
+    explicitSelectionMissing,
     initiateBlinkAction,
   ]);
 
@@ -463,7 +617,7 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
     );
 
   const renderParameterInput = (param: BlinkParameter) => {
-    const value = paramValues[param.name] ?? '';
+    const value = effectiveParamValues[param.name] ?? '';
     const setValue = (next: string) =>
       setParamValues((prev) => ({ ...prev, [param.name]: next }));
     const inputClassName =
@@ -628,24 +782,26 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
             </p>
           )}
 
-          {!metadata.disabled && linkedActions.length > 1 && (
-            <div className="flex flex-wrap gap-2">
-              {linkedActions.map((action) => (
-                <button
-                  key={action.href}
-                  disabled={busy}
-                  onClick={() => setSelectedHref(action.href)}
-                  className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
-                    selectedAction?.href === action.href
-                      ? 'bg-primary text-white'
-                      : 'bg-background text-textColor hover:bg-surface'
-                  }`}
-                >
-                  {action.label}
-                </button>
-              ))}
-            </div>
-          )}
+          {!metadata.disabled &&
+            (linkedActions.length > 1 || explicitSelectionMissing) &&
+            linkedActions.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {linkedActions.map((action) => (
+                  <button
+                    key={action.href}
+                    disabled={busy}
+                    onClick={() => setSelectedHref(action.href)}
+                    className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
+                      selectedAction?.href === action.href
+                        ? 'bg-primary text-white'
+                        : 'bg-background text-textColor hover:bg-surface'
+                    }`}
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            )}
 
           {!metadata.disabled &&
             (selectedAction?.parameters ?? []).map((param) => (
@@ -659,6 +815,13 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
                 {renderParameterInput(param)}
               </div>
             ))}
+
+          {explicitSelectionMissing && (
+            <p className="text-sm text-yellow-500">
+              The requested action is not offered by this Blink. Pick one of its
+              actions above to continue.
+            </p>
+          )}
 
           {errorMessage && (
             <p className="text-sm text-red-500">{errorMessage}</p>
@@ -677,9 +840,9 @@ export const BlinkActionMessageItem: FC<BlinkActionMessageItemProps> = ({
                 </button>
               ) : (
                 <button
-                  disabled={busy || !currentWallet}
+                  disabled={busy || !currentWallet || explicitSelectionMissing}
                   onClick={() =>
-                    initiateBlinkAction(selectedAction, paramValues)
+                    initiateBlinkAction(selectedAction, effectiveParamValues)
                   }
                   className="flex items-center gap-2 bg-primary text-white px-4 py-2 rounded-lg text-sm disabled:opacity-50"
                 >
